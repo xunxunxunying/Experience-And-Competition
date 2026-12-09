@@ -1,0 +1,264 @@
+import os
+import pandas as pd
+
+pd.set_option("display.width", 200)
+pd.set_option("display.max_columns", 50)
+
+ARCHIVE_DIR = r"F:\苏大\寒假实习\开源项目练习\Olist巴西电商\archive"
+print("数据目录存在：", os.path.isdir(ARCHIVE_DIR))
+
+
+CSV_FILES = {
+    "customers":            "olist_customers_dataset.csv",
+    "geolocation":          "olist_geolocation_dataset.csv",
+    "order_items":          "olist_order_items_dataset.csv",
+    "order_payments":       "olist_order_payments_dataset.csv",
+    "order_reviews":        "olist_order_reviews_dataset.csv",
+    "orders":               "olist_orders_dataset.csv",
+    "products":             "olist_products_dataset.csv",
+    "sellers":              "olist_sellers_dataset.csv",
+    "category_translation": "product_category_name_translation.csv",
+}
+
+dfs = {}
+for name, fname in CSV_FILES.items():
+    dfs[name] = pd.read_csv(os.path.join(ARCHIVE_DIR, fname), encoding="utf-8")
+    print(f"{name:22s} 行数={len(dfs[name]):>7d}")
+
+
+# ===== 2.1 订单状态分布 =====
+orders = dfs["orders"]
+
+status_dist = orders["order_status"].value_counts()
+status_ratio = (status_dist / len(orders) * 100).round(2)
+
+status_summary = pd.DataFrame({
+    "订单数": status_dist,
+    "占比%": status_ratio
+})
+display(status_summary)
+
+
+# ===== 2.2 订单关键字段缺失统计 =====
+time_cols = ["order_purchase_timestamp", "order_approved_at",
+             "order_delivered_carrier_date", "order_delivered_customer_date",
+             "order_estimated_delivery_date"]
+
+missing = pd.DataFrame({
+    "缺失数": [orders[c].isna().sum() for c in time_cols],
+    "缺失率%": [round(orders[c].isna().mean() * 100, 2) for c in time_cols]
+}, index=time_cols)
+display(missing)
+
+
+# ===== 2.3 商品品类、评论缺失 =====
+products = dfs["products"]
+reviews = dfs["order_reviews"]
+
+print("商品表品类缺失数：", products["product_category_name"].isna().sum())
+
+# 品类未匹配英文翻译的数量
+cat = products.merge(dfs["category_translation"],
+                     on="product_category_name", how="left")
+print("未匹配英文翻译的商品数：", cat["product_category_name_english"].isna().sum())
+
+print("评论标题为空：", reviews["review_comment_title"].isna().sum())
+print("评论正文为空：", reviews["review_comment_message"].isna().sum())
+
+
+# ===== 2.4 价格 / 运费分布与异常值 =====
+items = dfs["order_items"]
+
+print("price 描述统计：")
+display(items["price"].describe().round(2))
+print("\nfreight_value 描述统计：")
+display(items["freight_value"].describe().round(2))
+
+print("\n价格为 0 的明细行数：", (items["price"] == 0).sum())
+print("运费为 0 的明细行数：", (items["freight_value"] == 0).sum())
+
+# 看价格、运费的高分位数，判断极端值边界
+for col in ["price", "freight_value"]:
+    q99 = items[col].quantile(0.99)
+    q999 = items[col].quantile(0.999)
+    print(f"{col}：99% 分位={q99:.2f}，99.9% 分位={q999:.2f}，最大值={items[col].max():.2f}")
+
+
+# ===== 3.1 时间字段解析 + 成交口径标记 =====
+import numpy as np
+
+orders = dfs["orders"].copy()
+
+# 时间字符串转 datetime
+time_cols = ["order_purchase_timestamp", "order_approved_at",
+             "order_delivered_carrier_date", "order_delivered_customer_date",
+             "order_estimated_delivery_date"]
+for c in time_cols:
+    orders[c] = pd.to_datetime(orders[c], errors="coerce")
+
+# 成交口径标记：是否已送达成交
+orders["is_delivered"] = (orders["order_status"] == "delivered").astype(int)
+
+print("成交订单数：", orders["is_delivered"].sum())
+print("时间解析后缺失：")
+print(orders[time_cols].isna().sum())
+
+
+# ===== 3.2 明细按订单聚合 =====
+items = dfs["order_items"].copy()
+
+items_agg = items.groupby("order_id").agg(
+    商品件数=("order_item_id", "count"),
+    商品总额=("price", "sum"),
+    运费合计=("freight_value", "sum"),
+    卖家数=("seller_id", "nunique"),
+).reset_index()
+
+items_agg["订单总额"] = items_agg["商品总额"] + items_agg["运费合计"]
+display(items_agg.head())
+print("聚合后订单数：", len(items_agg))
+
+
+# ===== 3.3 支付按订单聚合 =====
+payments = dfs["order_payments"].copy()
+
+pay_agg = payments.groupby("order_id").agg(
+    支付笔数=("payment_sequential", "count"),
+    支付金额=("payment_value", "sum"),
+    主要支付方式=("payment_type", lambda x: x.mode().iloc[0]),
+    最大分期数=("payment_installments", "max"),
+).reset_index()
+
+display(pay_agg.head())
+
+
+# ===== 3.4 评价按订单聚合（一单可能多条评价，取最新一条）=====
+reviews = dfs["order_reviews"].copy()
+reviews["review_creation_date"] = pd.to_datetime(reviews["review_creation_date"], errors="coerce")
+
+# 同一订单多条评价，按时间取最新一条
+reviews = reviews.sort_values("review_creation_date").groupby("order_id").tail(1)
+review_agg = reviews[["order_id", "review_score", "review_comment_message"]].copy()
+review_agg["有无评论正文"] = review_agg["review_comment_message"].notna().astype(int)
+
+display(review_agg.head())
+print("有评价订单数：", len(review_agg))
+
+
+# ===== 3.5 左连接生成订单级宽表 =====
+order_wide = orders.merge(dfs["customers"][["customer_id", "customer_unique_id",
+                                            "customer_city", "customer_state"]],
+                          on="customer_id", how="left")
+order_wide = order_wide.merge(items_agg, on="order_id", how="left")
+order_wide = order_wide.merge(pay_agg, on="order_id", how="left")
+order_wide = order_wide.merge(review_agg, on="order_id", how="left")
+
+print("订单级宽表形状：", order_wide.shape)
+display(order_wide.head())
+
+
+# ===== 3.6 时效衍生字段 =====
+# 仅对有完整送达时间的订单计算时效
+
+# 下单 -> 送达 时长（天）
+order_wide["配送时长_天"] = (
+    order_wide["order_delivered_customer_date"] - order_wide["order_purchase_timestamp"]
+).dt.total_seconds() / 86400
+
+# 预计 vs 实际：正值表示延迟送达，负值表示提前
+order_wide["延迟天数"] = (
+    order_wide["order_delivered_customer_date"] - order_wide["order_estimated_delivery_date"]
+).dt.total_seconds() / 86400
+
+# 是否准时送达：实际送达 <= 预计送达
+order_wide["是否准时"] = (order_wide["延迟天数"] <= 0).astype("Int64")
+
+# 有完整送达时间的订单标记
+order_wide["有送达时间"] = order_wide["order_delivered_customer_date"].notna().astype(int)
+
+# 查看衍生字段统计
+display(order_wide[["配送时长_天", "延迟天数", "是否准时", "有送达时间"]].describe().round(2))
+
+
+# ===== 3.7 客户级宽表 =====
+# 先只保留成交订单用于客户价值聚合
+delivered = order_wide[order_wide["is_delivered"] == 1].copy()
+
+customer_wide = delivered.groupby("customer_unique_id").agg(
+    订单数=("order_id", "nunique"),
+    总消费额=("订单总额", "sum"),
+    平均客单价=("订单总额", "mean"),
+    最早下单时间=("order_purchase_timestamp", "min"),
+    最近下单时间=("order_purchase_timestamp", "max"),
+    购买品类数=("商品件数", "count"),
+    平均评分=("review_score", "mean"),
+    所在州=("customer_state", "first"),
+).reset_index()
+
+# 客户停留天数：最近一单 - 最早一单
+customer_wide["客户活跃天数"] = (
+    customer_wide["最近下单时间"] - customer_wide["最早下单时间"]
+).dt.days
+
+print("客户级宽表形状：", customer_wide.shape)
+display(customer_wide.head())
+
+
+# ===== 3.8 保存宽表 =====
+import os
+DATA_OUT = r"F:\苏大\寒假实习\开源项目练习\Olist巴西电商\data"
+os.makedirs(DATA_OUT, exist_ok=True)
+
+order_wide.to_csv(os.path.join(DATA_OUT, "order_wide.csv"), index=False, encoding="utf-8-sig")
+customer_wide.to_csv(os.path.join(DATA_OUT, "customer_wide.csv"), index=False, encoding="utf-8-sig")
+
+print("已保存：")
+print(" -", os.path.join(DATA_OUT, "order_wide.csv"))
+print(" -", os.path.join(DATA_OUT, "customer_wide.csv"))
+
+
+# ===== 校验 1：订单宽表唯一性 =====
+print("订单宽表行数：", len(order_wide))
+print("唯一 order_id 数：", order_wide["order_id"].nunique())
+print("重复订单数：", len(order_wide) - order_wide["order_id"].nunique())
+
+
+# ===== 校验 2：订单总额与支付金额对比 =====
+cmp = order_wide[["order_id", "订单总额", "支付金额"]].dropna(subset=["订单总额", "支付金额"]).copy()
+cmp["差额"] = (cmp["订单总额"] - cmp["支付金额"]).round(2)
+cmp["差额占比%"] = (cmp["差额"].abs() / cmp["订单总额"] * 100).round(2)
+
+print("可对比订单数：", len(cmp))
+print("差额描述统计：")
+display(cmp["差额"].describe().round(2))
+print("\n差额占比超过 10% 的订单数：", (cmp["差额占比%"] > 10).sum())
+print("差额占比超过 20% 的订单数：", (cmp["差额占比%"] > 20).sum())
+
+# 看几笔差异最大的订单
+display(cmp.sort_values("差额占比%", ascending=False).head(10))
+
+
+# ===== 校验 3：客户宽表唯一性 =====
+print("客户宽表行数：", len(customer_wide))
+print("唯一 customer_unique_id 数：", customer_wide["customer_unique_id"].nunique())
+print("重复客户数：", len(customer_wide) - customer_wide["customer_unique_id"].nunique())
+
+# 复购客户数（订单数 > 1）
+print("复购客户数（订单数>1）：", (customer_wide["订单数"] > 1).sum())
+print("复购客户占比%：", round((customer_wide["订单数"] > 1).mean() * 100, 2))
+
+
+# ===== 校验 4：口径一致性 =====
+# delivered 订单是否都有送达时间
+delivered = order_wide[order_wide["is_delivered"] == 1]
+print("delivered 订单数：", len(delivered))
+print("delivered 中缺送达时间的订单数：", delivered["order_delivered_customer_date"].isna().sum())
+
+# 非 delivered 订单数量是否与阶段1一致
+print("\n各状态订单数：")
+display(order_wide["order_status"].value_counts())
+
+# 成交订单消费额合计（GMV 初步口径，供阶段3核对）
+print("\n成交订单订单总额合计：", round(delivered["订单总额"].sum(), 2))
+
+

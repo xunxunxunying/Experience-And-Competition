@@ -1,0 +1,651 @@
+import os
+import pandas as pd
+
+pd.set_option("display.width", 200)
+pd.set_option("display.max_columns", 50)
+
+ARCHIVE_DIR = r"F:\苏大\寒假实习\开源项目练习\Olist巴西电商\archive"
+print("数据目录存在：", os.path.isdir(ARCHIVE_DIR))
+
+
+CSV_FILES = {
+    "customers":            "olist_customers_dataset.csv",
+    "geolocation":          "olist_geolocation_dataset.csv",
+    "order_items":          "olist_order_items_dataset.csv",
+    "order_payments":       "olist_order_payments_dataset.csv",
+    "order_reviews":        "olist_order_reviews_dataset.csv",
+    "orders":               "olist_orders_dataset.csv",
+    "products":             "olist_products_dataset.csv",
+    "sellers":              "olist_sellers_dataset.csv",
+    "category_translation": "product_category_name_translation.csv",
+}
+
+dfs = {}
+for name, fname in CSV_FILES.items():
+    dfs[name] = pd.read_csv(os.path.join(ARCHIVE_DIR, fname), encoding="utf-8")
+    print(f"{name:22s} 行数={len(dfs[name]):>7d}")
+
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+
+base = r"F:\苏大\寒假实习\开源项目练习\Olist巴西电商"
+ow = pd.read_csv(base + r"\data\order_wide.csv")
+
+# 时效分析样本：成交且有完整送达时间
+d = ow[(ow["is_delivered"].astype(int) == 1) &
+       (ow["有送达时间"].astype(int) == 1)].copy()
+
+# 先确认关键字段取值
+print("是否准时 取值:", d["是否准时"].unique())
+print("有送达时间 取值:", d["有送达时间"].unique())
+
+# 与 SQL 5-1-2 交叉校验
+print("\n样本订单数:", len(d))
+print("准时率(%):", round(d["是否准时"].astype(int).mean() * 100, 1))
+print("配送时长均值(天):", round(d["配送时长_天"].mean(), 1))
+print("延迟天数均值(天):", round(d["延迟天数"].mean(), 1))
+print("延迟率(%):", round((d["延迟天数"] > 0).mean() * 100, 1))
+
+
+# 用原始日期时间戳重算延迟天数（对齐 SQL：送达 - 预计送达，>0 为延迟）
+d["deliv"] = pd.to_datetime(d["order_delivered_customer_date"])
+d["est"]   = pd.to_datetime(d["order_estimated_delivery_date"])
+d["delay_recalc"] = (d["deliv"].dt.normalize() - d["est"].dt.normalize()).dt.days
+
+# 重算口径下的准时/延迟
+准时_recalc = (d["delay_recalc"] <= 0).mean() * 100
+延迟_recalc = (d["delay_recalc"] > 0).mean() * 100
+print("重算准时率(%):", round(准时_recalc, 1))
+print("重算延迟率(%):", round(延迟_recalc, 1))
+print("重算延迟天数均值:", round(d["delay_recalc"].mean(), 1))
+
+# 宽表现成列 vs 重算，定位不一致的记录
+diff_mask = d["延迟天数"] != d["delay_recalc"]
+print("\n延迟天数不一致条数:", diff_mask.sum())
+print(d.loc[diff_mask, ["延迟天数", "delay_recalc"]].head(10))
+
+# 顺便看宽表“是否准时”与重算口径的交叉
+ct = pd.crosstab(d["是否准时"], d["delay_recalc"] <= 0)
+print("\n宽表是否准时 × 重算是否准时：")
+display(ct)
+
+
+# 统一按日期整天重算（对齐 SQL DATEDIFF 口径）
+d["purchase"]  = pd.to_datetime(d["order_purchase_timestamp"])
+d["deliv"]     = pd.to_datetime(d["order_delivered_customer_date"])
+d["est"]       = pd.to_datetime(d["order_estimated_delivery_date"])
+
+d["配送时长"] = (d["deliv"].dt.normalize() - d["purchase"].dt.normalize()).dt.days
+d["延迟天数"] = (d["deliv"].dt.normalize() - d["est"].dt.normalize()).dt.days
+d["是否准时"] = (d["延迟天数"] <= 0).astype(int)
+
+# 与 SQL 5-1-2 校验
+print("样本订单数:", len(d))
+print("配送时长均值(天):", round(d["配送时长"].mean(), 1))
+print("延迟天数均值(天):", round(d["延迟天数"].mean(), 1))
+print("准时率(%):", round(d["是否准时"].mean() * 100, 1))
+print("延迟率(%):", round((d["延迟天数"] > 0).mean() * 100, 1))
+
+
+import os
+print("base =", base)
+print("base 存在:", os.path.exists(base))
+print("charts 目录存在:", os.path.exists(base + r"\charts"))
+
+
+import matplotlib.pyplot as plt
+plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "DejaVu Sans"]
+plt.rcParams["axes.unicode_minus"] = False   # 正常显示负号
+
+# 1) 配送时长 / 延迟天数描述统计（含分位数）
+desc = d[["配送时长", "延迟天数"]].describe(
+    percentiles=[0.25, 0.5, 0.75, 0.9]
+).round(1)
+display(desc)
+
+# 2) 分布图：配送时长 + 延迟天数
+fig, axes = plt.subplots(1, 2, figsize=(13, 4.5))
+
+axes[0].hist(d["配送时长"], bins=50, color="#4C78A8", edgecolor="white")
+axes[0].set_title("配送时长分布（天）")
+axes[0].set_xlabel("天"); axes[0].set_ylabel("订单数")
+
+axes[1].hist(d["延迟天数"], bins=50, color="#F2A65A", edgecolor="white")
+axes[1].set_title("延迟天数分布（天，负值=提前送达）")
+axes[1].set_xlabel("天")
+
+fig.tight_layout()
+import os
+charts_dir = os.path.join(base, "charts")
+os.makedirs(charts_dir, exist_ok=True)
+plt.savefig(os.path.join(charts_dir, "时效分布.png"),
+            dpi=150, bbox_inches="tight")
+plt.show()
+
+
+# 3) 时效分段（提前 / 准时 / 轻度延迟 / 中度延迟 / 严重延迟）
+bins   = [-1000, -7, 0, 3, 7, 1000]
+labels = ["提前≥7天", "准时(0天)", "延迟1-3天", "延迟4-7天", "延迟>7天"]
+d["时效分段"] = pd.cut(d["延迟天数"], bins=bins, labels=labels)
+
+seg_time = d.groupby("时效分段", observed=True).agg(
+    订单数=("order_id", "count"),
+    平均评分=("review_score", "mean"),
+    差评率=("review_score", lambda x: (x <= 2).mean()),
+).round(3)
+seg_time["订单占比%"] = (seg_time["订单数"] / seg_time["订单数"].sum() * 100).round(1)
+display(seg_time[["订单数", "订单占比%", "平均评分", "差评率"]])
+
+
+from scipy.stats import kruskal, chi2_contingency
+
+d["是否延迟"] = (d["延迟天数"] > 0).astype(int)
+
+# 1) 准时 vs 延迟 分组画像
+grp = d.groupby("是否延迟").agg(
+    订单数=("order_id", "count"),
+    平均评分=("review_score", "mean"),
+    差评率=("review_score", lambda x: (x <= 2).mean()),
+    一分占比=("review_score", lambda x: (x == 1).mean()),
+    五分占比=("review_score", lambda x: (x == 5).mean()),
+).round(3)
+grp["订单占比%"] = (grp["订单数"] / grp["订单数"].sum() * 100).round(1)
+display(grp[["订单数", "订单占比%", "平均评分", "差评率", "一分占比", "五分占比"]])
+
+# 2) 评分组间差异：Kruskal-Wallis 非参检验
+on_time = d.loc[d["是否延迟"] == 0, "review_score"].dropna()
+late    = d.loc[d["是否延迟"] == 1, "review_score"].dropna()
+h, p_score = kruskal(on_time, late)
+print("评分 KW 统计量:", round(h, 3), " p 值:", p_score)
+
+# 3) 差评率组间差异：卡方检验
+ct = pd.crosstab(d["是否延迟"], d["review_score"] <= 2)
+chi2, p_bad, _, _ = chi2_contingency(ct)
+print("差评卡方统计量:", round(chi2, 3), " p 值:", p_bad)
+
+
+def dim_report(col, min_n=100):
+    g = d.groupby(col).agg(
+        订单数=("order_id", "count"),
+        平均评分=("review_score", "mean"),
+        差评率=("review_score", lambda x: (x <= 2).mean()),
+        延迟率=("是否延迟", "mean"),
+    )
+    g = g[g["订单数"] >= min_n]          # 过滤小样本，避免个别小样本失真
+    g["平均评分"] = g["平均评分"].round(2)
+    g["差评率"]   = g["差评率"].round(3)
+    g["延迟率"]   = g["延迟率"].round(3)
+    return g.sort_values("差评率", ascending=False)
+
+# 1) 州维度（差评率 TOP10）
+state_rep = dim_report("customer_state")
+print("=== 各州差评率 TOP10（订单≥100）===")
+display(state_rep.head(10))
+
+# 2) 品类维度（差评率 TOP10）
+cat_rep = dim_report("主品类")
+print("=== 各品类差评率 TOP10（订单≥100）===")
+display(cat_rep.head(10))
+
+# 3) 支付方式维度
+pay_rep = dim_report("主要支付方式", min_n=50)
+print("=== 各支付方式差评率 ===")
+display(pay_rep)
+
+# 4) 价格段维度（订单总额四分位）
+d["价格段"] = pd.qcut(d["订单总额"], 4,
+                      labels=["Q1低价", "Q2中低", "Q3中高", "Q4高价"])
+price_rep = d.groupby("价格段", observed=True).agg(
+    订单数=("order_id", "count"),
+    平均评分=("review_score", "mean"),
+    差评率=("review_score", lambda x: (x <= 2).mean()),
+    延迟率=("是否延迟", "mean"),
+).round(3)
+print("=== 各价格段差评率 ===")
+display(price_rep)
+
+
+# 莫兰迪色板（后续所有图默认沿用）
+C_BLUE   = "#4C78A8"
+C_ORANGE = "#F2A65A"
+C_TEAL   = "#72B7B2"
+C_GREEN  = "#9BBF85"
+
+fig, axes = plt.subplots(2, 2, figsize=(14, 11))
+
+# 左上：品类差评率—延迟率散点（仅标注代表品类，避免重叠与出界）
+ax = axes[0, 0]
+cp = cat_rep.reset_index()
+ax.scatter(cp["延迟率"], cp["差评率"], s=55, color=C_BLUE,
+           alpha=0.85, edgecolor="white")
+
+keep = {"fashion_male_clothing", "office_furniture", "audio",
+        "construction_tools_safety", "fixed_telephony", "bed_bath_table"}
+# 逐个指定偏移方向，最右点标签向左放，避免出界
+offsets = {
+    "fashion_male_clothing":     (4,  6),
+    "office_furniture":          (4,  4),
+    "audio":                     (-6,  6),
+    "construction_tools_safety": (4, -10),
+    "fixed_telephony":           (4,  4),
+    "bed_bath_table":            (4,  4),
+}
+align = {"audio": "right"}
+
+for _, r in cp.iterrows():
+    if r["主品类"] in keep:
+        dx, dy = offsets.get(r["主品类"], (4, 4))
+        ha = align.get(r["主品类"], "left")
+        ax.annotate(r["主品类"], (r["延迟率"], r["差评率"]),
+                    fontsize=8, xytext=(dx, dy),
+                    textcoords="offset points", ha=ha)
+
+ax.margins(x=0.18, y=0.14)   # 四周留白，防止标签贴边被裁
+ax.set_xlabel("延迟率"); ax.set_ylabel("差评率")
+ax.set_title("品类：差评率—延迟率分布")
+ax.grid(alpha=0.3)
+
+
+# 右上：价格段差评率 / 延迟率双柱
+ax = axes[0, 1]
+x = np.arange(len(price_rep)); w = 0.35
+ax.bar(x - w/2, price_rep["差评率"], w, label="差评率", color=C_BLUE)
+ax.bar(x + w/2, price_rep["延迟率"], w, label="延迟率", color=C_ORANGE)
+ax.set_xticks(x); ax.set_xticklabels(price_rep.index)
+ax.set_ylabel("比例"); ax.legend()
+ax.set_title("各价格段差评率与延迟率")
+
+# 左下：州 TOP10 差评条形，橙点叠加延迟率
+ax = axes[1, 0]
+st = state_rep.head(10).sort_values("差评率")
+ax.barh(st.index, st["差评率"], color=C_TEAL, alpha=0.9)
+ax.scatter(st["延迟率"], np.arange(len(st)), color=C_ORANGE, zorder=5, label="延迟率")
+ax.set_xlabel("比例"); ax.legend()
+ax.set_title("各州差评率 TOP10（橙点=延迟率）")
+
+# 右下：品类 TOP10 差评条形，橙点叠加延迟率
+ax = axes[1, 1]
+ct = cat_rep.head(10).sort_values("差评率")
+ax.barh(ct.index, ct["差评率"], color=C_GREEN, alpha=0.9)
+ax.scatter(ct["延迟率"], np.arange(len(ct)), color=C_ORANGE, zorder=5, label="延迟率")
+ax.set_xlabel("比例"); ax.legend()
+ax.set_title("各品类差评率 TOP10（橙点=延迟率）")
+
+fig.tight_layout()
+plt.savefig(os.path.join(charts_dir, "差评维度拆解.png"),
+            dpi=150, bbox_inches="tight")
+plt.show()
+
+
+import re
+from collections import Counter
+
+# 葡语常见停用词（轻量过滤）
+stop = set("""de da do das dos em no na nos nas com sem por para e ou que se eu me
+meu minha um uma uns umas ao aos ele ela eles elas isso esse essa este esta dele dela
+seu sua seus suas como mas mais muito quando porque não nao sim foi tem ter ser era
+era eram já ainda bem mal sempre nunca aqui onde qual está estou faz você vocês dia
+pro produto produto""".split())
+
+def clean_words(text):
+    text = str(text).lower()
+    text = re.sub(r"[^a-záàâãéèêíïóôõúüç\s]", " ", text)
+    return [w for w in text.split() if len(w) >= 3 and w not in stop]
+
+# 差评 / 好评且有正文
+# 直接以评论正文非空判断是否有文本（规避缺失值 astype 报错）
+has_text = d["review_comment_message"].notna() & \
+           (d["review_comment_message"].astype(str).str.strip() != "")
+
+bad  = d[(d["review_score"] <= 2) & has_text]
+good = d[(d["review_score"] >= 4) & has_text]
+print("差评有正文:", len(bad), " 好评有正文:", len(good))
+
+
+# 词频
+bad_words, good_words = Counter(), Counter()
+for t in bad["review_comment_message"]:
+    bad_words.update(clean_words(t))
+for t in good["review_comment_message"]:
+    good_words.update(clean_words(t))
+
+bad_top  = pd.DataFrame(bad_words.most_common(20),  columns=["词", "差评词频"])
+good_top = pd.DataFrame(good_words.most_common(20), columns=["词", "好评词频"])
+print("\n=== 差评高频词 TOP20 ===")
+display(bad_top)
+print("\n=== 好评高频词 TOP20 ===")
+display(good_top)
+
+# 关键词归类：履约类 / 商品类
+delay_kw = ["prazo", "atraso", "atrasado", "atrasaram", "demora", "demorou",
+             "entrega", "entregue", "entregaram", "chegou", "chegar", "faltando",
+             "faltou", "esperando", "esperava", "atraso"]
+prod_kw  = ["qualidade", "tamanho", "ruim", "pessimo", "péssimo", "defeito",
+             "diferente", "errado", "errada", "troca", "pequeno", "grande",
+             "quebrado", "material", "cor", "mancha", "ruim"]
+
+def kw_count(words, kws):
+    return sum(v for k, v in words.items() if k in kws)
+
+print("\n=== 关键词词频归类 ===")
+print("差评 履约类词频:", kw_count(bad_words, delay_kw))
+print("差评 商品类词频:", kw_count(bad_words, prod_kw))
+print("好评 履约类词频:", kw_count(good_words, delay_kw))
+print("好评 商品类词频:", kw_count(good_words, prod_kw))
+
+
+# 1) 差评高频词 TOP15 条形图
+top15 = bad_top.head(15).iloc[::-1]
+
+# 2) 履约/商品关键词：按每百条评论密度对比（消除样本基数差异）
+bad_delay = kw_count(bad_words, delay_kw) / len(bad) * 100
+bad_prod  = kw_count(bad_words, prod_kw)  / len(bad) * 100
+good_delay = kw_count(good_words, delay_kw) / len(good) * 100
+good_prod  = kw_count(good_words, prod_kw)  / len(good) * 100
+
+fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+
+axes[0].barh(top15["词"], top15["差评词频"], color=C_BLUE)
+axes[0].set_title("差评高频词 TOP15")
+axes[0].set_xlabel("词频")
+
+x = np.arange(2); w = 0.35
+axes[1].bar(x - w/2, [bad_delay, bad_prod], w, label="差评", color=C_ORANGE)
+axes[1].bar(x + w/2, [good_delay, good_prod], w, label="好评", color=C_TEAL)
+axes[1].set_xticks(x); axes[1].set_xticklabels(["履约类", "商品类"])
+axes[1].set_ylabel("每百条评论提及次数")
+axes[1].legend(); axes[1].set_title("履约/商品关键词提及密度对比")
+
+fig.tight_layout()
+plt.savefig(os.path.join(charts_dir, "差评文本词频.png"),
+            dpi=150, bbox_inches="tight")
+plt.show()
+
+print("差评 履约密度:", round(bad_delay, 1), " 商品密度:", round(bad_prod, 1))
+print("好评 履约密度:", round(good_delay, 1), " 商品密度:", round(good_prod, 1))
+
+
+from pathlib import Path
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+
+# 低饱和莫兰迪配色（与全项目统一）
+BLUE, ORANGE, TEAL, GREEN = '#4C78A8', '#F2A65A', '#72B7B2', '#9BBF85'
+plt.rcParams['font.sans-serif'] = ['Microsoft YaHei', 'SimHei']
+plt.rcParams['axes.unicode_minus'] = False
+
+# 直接写死真实项目根（中文路径用 r'' 原始字符串，避免反斜杠转义）
+ROOT = Path(r'F:\苏大\寒假实习\开源项目练习\Olist巴西电商')
+
+# 断言：先确认 archive 目录真的存在，不存在会直接报清晰的错误提示
+assert (ROOT / 'archive').exists(), f'未找到 archive 目录，请核对路径：{ROOT}'
+print('项目根：', ROOT)
+
+
+orders  = pd.read_csv(ROOT / 'archive' / 'olist_orders_dataset.csv')
+items   = pd.read_csv(ROOT / 'archive' / 'olist_order_items_dataset.csv')
+reviews = pd.read_csv(ROOT / 'archive' / 'olist_order_reviews_dataset.csv')
+sellers = pd.read_csv(ROOT / 'archive' / 'olist_sellers_dataset.csv')
+print('orders', orders.shape, 'items', items.shape, 'reviews', reviews.shape)
+
+
+# 成交且有送达时间
+o = orders[orders['order_status'] == 'delivered'].copy()
+o = o[o['order_delivered_customer_date'].notna()]
+
+# 时间戳转日期，按整天重算延迟（不采信宽表旧浮点列）
+for c in ['order_purchase_timestamp',
+          'order_delivered_customer_date',
+          'order_estimated_delivery_date']:
+    o[c] = pd.to_datetime(o[c])
+o['late_days'] = (o['order_delivered_customer_date'].dt.normalize()
+                  - o['order_estimated_delivery_date'].dt.normalize()).dt.days
+o['is_late'] = (o['late_days'] > 0).astype(int)
+
+# 主卖家：每单 order_item_id 最小的一条
+items = items.sort_values(['order_id', 'order_item_id'])
+main = items.groupby('order_id', as_index=False).first()[['order_id', 'seller_id']]
+
+# 一个订单多条评价时取第一条
+reviews = reviews.sort_values('review_id').drop_duplicates('order_id', keep='first')
+
+d = o.merge(main, on='order_id', how='left') \
+     .merge(reviews[['order_id', 'review_score']], on='order_id', how='left')
+d['is_bad'] = (d['review_score'] <= 2).astype(int)
+print('纳入样本订单数：', len(d))
+
+
+seller = d.groupby('seller_id').agg(
+    order_cnt=('order_id', 'count'),
+    bad_cnt=('is_bad', 'sum'),
+    avg_score=('review_score', 'mean'),
+    late_rate=('is_late', 'mean'),
+).reset_index()
+seller['bad_rate'] = seller['bad_cnt'] / seller['order_cnt']
+
+# 差评集中度 CR
+seller_sorted = seller.sort_values('bad_cnt', ascending=False).reset_index(drop=True)
+total_bad = seller['bad_cnt'].sum()
+for k in [5, 10, 20, 50]:
+    cr = seller_sorted.head(k)['bad_cnt'].sum() / total_bad
+    print(f'CR{k:>2} 差评集中度：{cr:.1%}')
+
+big = seller[seller['order_cnt'] >= 30].copy()
+print('\n卖家总数：', len(seller), '｜订单≥30 的卖家：', len(big))
+print('大卖家差评率中位数：{:.1%}'.format(big['bad_rate'].median()))
+print('大卖家延迟率中位数：{:.1%}'.format(big['late_rate'].median()))
+
+seller.to_csv(ROOT / 'data' / 'seller_review.csv',
+              index=False, encoding='utf-8-sig')
+
+
+top = big.sort_values('bad_rate', ascending=False).head(15).sort_values('bad_rate')
+
+fig, ax = plt.subplots(figsize=(9, 6))
+ax.barh(range(len(top)), top['bad_rate'] * 100, color=BLUE)
+ax.set_yticks(range(len(top)))
+ax.set_yticklabels([s[:8] for s in top['seller_id']], fontsize=8)
+for i, (rate, cnt) in enumerate(zip(top['bad_rate'], top['order_cnt'])):
+    ax.text(rate * 100 + 0.5, i, f'{rate*100:.1f}% (n={cnt})',
+            va='center', fontsize=8)
+ax.set_xlabel('差评率 (%)')
+ax.set_title('差评率 TOP15 卖家（订单 ≥ 30）')
+ax.set_xlim(0, top['bad_rate'].max() * 100 + 12)
+plt.tight_layout()
+plt.savefig(ROOT / 'charts' / '卖家差评拆解.png', dpi=150)
+plt.show()
+
+
+seller_sorted['bad_cum'] = seller_sorted['bad_cnt'].cumsum() / total_bad
+x = np.arange(1, len(seller_sorted) + 1) / len(seller_sorted)
+
+fig, ax = plt.subplots(figsize=(8, 6))
+ax.plot(x * 100, seller_sorted['bad_cum'] * 100, color=ORANGE, lw=2,
+        label='差评累计曲线')
+ax.plot([0, 100], [0, 100], '--', color='gray', lw=1, label='完全均匀分布')
+ax.set_xlabel('卖家累计占比（按差评数降序, %）')
+ax.set_ylabel('差评订单累计占比 (%)')
+ax.set_title('差评订单在卖家中的集中度')
+ax.legend()
+plt.tight_layout()
+plt.savefig(ROOT / 'charts' / '差评卖家集中度.png', dpi=150)
+plt.show()
+
+
+top15 = big.sort_values('bad_rate', ascending=False).head(15).copy()
+top15['seller_short'] = top15['seller_id'].str[:8]
+
+# 三档划分：延迟≥15% 偏履约型；<8% 偏商品型；中间为混合型
+def classify(late):
+    if late >= 0.15:
+        return '偏履约型'
+    elif late < 0.08:
+        return '偏商品型'
+    else:
+        return '混合型'
+
+top15['类型倾向'] = top15['late_rate'].apply(classify)
+
+print(top15[['seller_short', 'order_cnt', 'bad_rate', 'late_rate',
+             'avg_score', '类型倾向']]
+      .sort_values('bad_rate', ascending=False)
+      .to_string(index=False,
+                 formatters={'bad_rate': '{:.1%}'.format,
+                             'late_rate': '{:.1%}'.format,
+                             'avg_score': '{:.2f}'.format}))
+
+
+rv = reviews[['order_id', 'review_score', 'review_comment_message']].copy()
+rv['msg'] = rv['review_comment_message'].fillna('').str.lower().str.strip()
+
+# 只保留成交且有送达时间的订单（与第 5 章口径一致）
+valid = set(d['order_id'])
+rv = rv[rv['order_id'].isin(valid)]
+
+bad = rv[(rv['review_score'] <= 2) & (rv['msg'].str.len() > 0)].copy()
+good = rv[(rv['review_score'] >= 4) & (rv['msg'].str.len() > 0)].copy()
+
+print('差评有正文：', len(bad))
+print('好评有正文：', len(good))
+
+
+# 葡语主题关键词（一条评论可命中多个主题）
+themes = {
+    '履约延迟':   ['prazo', 'entrega', 'demora', 'atraso', 'demorou',
+                  'atrasado', 'não chegou', 'esperando', 'ainda não'],
+    '质量缺陷':   ['qualidade', 'defeito', 'quebrado', 'danificado', 'ruim',
+                  'péssimo', 'estragado', 'defeituoso', 'amassado'],
+    '尺码版型':   ['tamanho', 'roupa', 'vestido', 'grande', 'pequeno', 'medida'],
+    '与描述不符': ['diferente', 'foto', 'anúncio', 'descrição', 'propaganda', 'enganado'],
+    '未到货缺件': ['faltando', 'faltou', 'não recebi', 'incompleto', 'não veio'],
+}
+
+def hit(text, keys):
+    return any(k in text for k in keys)
+
+for t, keys in themes.items():
+    bad[t] = bad['msg'].apply(lambda x: hit(x, keys))
+    good[t] = good['msg'].apply(lambda x: hit(x, keys))
+
+theme_tab = pd.DataFrame({
+    '差评命中数': [int(bad[t].sum()) for t in themes],
+    '差评占比':  [bad[t].mean() for t in themes],
+    '好评占比':  [good[t].mean() for t in themes],
+}, index=list(themes.keys()))
+
+print(theme_tab.sort_values('差评占比', ascending=False).to_string(
+    formatters={'差评占比': '{:.1%}'.format, '好评占比': '{:.1%}'.format}))
+
+theme_tab.to_csv(ROOT / 'data' / 'review_theme.csv', encoding='utf-8-sig')
+
+
+def pick(theme, n=2, minlen=25, maxlen=220):
+    sub = bad[bad[theme] & bad['msg'].str.len().between(minlen, maxlen)]
+    sub = sub.drop_duplicates('msg')
+    return sub['msg'].head(n).tolist()
+
+for t in themes:
+    print('\n===== ' + t + ' =====')
+    for msg in pick(t):
+        print('•', msg)
+
+
+geo = pd.read_csv(ROOT / 'archive' / 'olist_geolocation_dataset.csv',
+                  dtype={'geolocation_zip_code_prefix': str})
+geo_zip = geo.groupby('geolocation_zip_code_prefix').agg(
+    lat=('geolocation_lat', 'mean'),
+    lng=('geolocation_lng', 'mean')
+).reset_index().rename(columns={'geolocation_zip_code_prefix': 'zip'})
+
+cust = pd.read_csv(ROOT / 'archive' / 'olist_customers_dataset.csv',
+                   dtype={'customer_zip_code_prefix': str})
+cust = cust[['customer_id', 'customer_zip_code_prefix']].rename(
+    columns={'customer_zip_code_prefix': 'cust_zip'})
+
+sell = pd.read_csv(ROOT / 'archive' / 'olist_sellers_dataset.csv',
+                   dtype={'seller_zip_code_prefix': str})
+sell = sell[['seller_id', 'seller_zip_code_prefix']].rename(
+    columns={'seller_zip_code_prefix': 'sell_zip'})
+
+dc = d.merge(cust, on='customer_id', how='left') \
+      .merge(geo_zip.add_prefix('c_'), left_on='cust_zip', right_on='c_zip', how='left') \
+      .drop(columns=['c_zip']) \
+      .merge(sell, on='seller_id', how='left') \
+      .merge(geo_zip.add_prefix('s_'), left_on='sell_zip', right_on='s_zip', how='left') \
+      .drop(columns=['s_zip'])
+
+print('关联后订单数：', len(dc))
+print('买家坐标缺失：', dc['c_lat'].isna().sum())
+print('卖家坐标缺失：', dc['s_lat'].isna().sum())
+
+
+def haversine(lat1, lon1, lat2, lon2):
+    R = 6371.0  # 地球半径 km
+    p1, p2 = np.radians(lat1), np.radians(lat2)
+    dphi = np.radians(lat2 - lat1)
+    dlmb = np.radians(lon2 - lon1)
+    a = np.sin(dphi / 2) ** 2 + np.cos(p1) * np.cos(p2) * np.sin(dlmb / 2) ** 2
+    return 2 * R * np.arcsin(np.sqrt(a))
+
+dc['distance_km'] = haversine(dc['c_lat'], dc['c_lng'], dc['s_lat'], dc['s_lng'])
+dc = dc[dc['distance_km'].notna()].copy()
+
+print('坐标可匹配订单：', len(dc))
+print(dc['distance_km'].describe().round(1))
+
+# 距离五分位分组
+dc['距离段'] = pd.qcut(dc['distance_km'], 5,
+                       labels=['Q1 最近', 'Q2', 'Q3', 'Q4', 'Q5 最远'])
+
+seg_dist = dc.groupby('距离段', observed=True).agg(
+    订单数=('order_id', 'count'),
+    距离中位_km=('distance_km', 'median'),
+    延迟率=('is_late', 'mean'),
+    差评率=('is_bad', 'mean'),
+    平均评分=('review_score', 'mean'),
+).reset_index()
+
+print(seg_dist.to_string(
+    formatters={'延迟率': '{:.1%}'.format, '差评率': '{:.1%}'.format,
+                '平均评分': '{:.2f}'.format, '距离中位_km': '{:.1f}'.format}))
+
+# Spearman 相关（距离偏态，不用 Pearson）
+from scipy.stats import spearmanr
+rho_late, p_late = spearmanr(dc['distance_km'], dc['late_days'])
+rho_bad,  p_bad  = spearmanr(dc['distance_km'], dc['is_bad'])
+print(f'\n距离 vs 延迟天数：Spearman ρ={rho_late:.3f}, p={p_late:.3g}')
+print(f'距离 vs 差评：    Spearman ρ={rho_bad:.3f}, p={p_bad:.3g}')
+
+dc[['order_id', 'distance_km', '距离段']].to_csv(
+    ROOT / 'data' / 'order_distance.csv', index=False, encoding='utf-8-sig')
+
+
+fig, ax = plt.subplots(figsize=(9, 5.5))
+x = np.arange(len(seg_dist))
+w = 0.38
+
+ax.bar(x - w / 2, seg_dist['延迟率'] * 100, w, color=BLUE, label='延迟率')
+ax.bar(x + w / 2, seg_dist['差评率'] * 100, w, color=ORANGE, label='差评率')
+
+ax.set_xticks(x)
+ax.set_xticklabels(seg_dist['距离段'])
+ax.set_ylabel('百分比 (%)')
+ax.set_title('配送距离与延迟率、差评率（距离五分位）')
+ax.legend()
+
+for i, (lr, br) in enumerate(zip(seg_dist['延迟率'], seg_dist['差评率'])):
+    ax.text(i - w / 2, lr * 100 + 0.4, f'{lr*100:.1f}%', ha='center', fontsize=8)
+    ax.text(i + w / 2, br * 100 + 0.4, f'{br*100:.1f}%', ha='center', fontsize=8)
+
+plt.tight_layout()
+plt.savefig(ROOT / 'charts' / '距离与差评.png', dpi=150)
+plt.show()
+
+
+from scipy.stats import spearmanr
+rho_late_bin, p_late_bin = spearmanr(dc['distance_km'], dc['is_late'])
+print(f'距离 vs 是否延迟：Spearman ρ={rho_late_bin:.3f}, p={p_late_bin:.3g}')
+

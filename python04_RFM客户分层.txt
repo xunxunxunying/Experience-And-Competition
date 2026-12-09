@@ -1,0 +1,342 @@
+import os
+import pandas as pd
+
+pd.set_option("display.width", 200)
+pd.set_option("display.max_columns", 50)
+
+ARCHIVE_DIR = r"F:\苏大\寒假实习\开源项目练习\Olist巴西电商\archive"
+print("数据目录存在：", os.path.isdir(ARCHIVE_DIR))
+
+
+CSV_FILES = {
+    "customers":            "olist_customers_dataset.csv",
+    "geolocation":          "olist_geolocation_dataset.csv",
+    "order_items":          "olist_order_items_dataset.csv",
+    "order_payments":       "olist_order_payments_dataset.csv",
+    "order_reviews":        "olist_order_reviews_dataset.csv",
+    "orders":               "olist_orders_dataset.csv",
+    "products":             "olist_products_dataset.csv",
+    "sellers":              "olist_sellers_dataset.csv",
+    "category_translation": "product_category_name_translation.csv",
+}
+
+dfs = {}
+for name, fname in CSV_FILES.items():
+    dfs[name] = pd.read_csv(os.path.join(ARCHIVE_DIR, fname), encoding="utf-8")
+    print(f"{name:22s} 行数={len(dfs[name]):>7d}")
+
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+
+plt.rcParams["font.sans-serif"] = ["Microsoft YaHei"]
+plt.rcParams["axes.unicode_minus"] = False
+
+base = r"F:\苏大\寒假实习\开源项目练习\Olist巴西电商\data"
+ow = pd.read_csv(
+    base + r"\order_wide.csv",
+    parse_dates=["order_purchase_timestamp"]
+)
+cw = pd.read_csv(
+    base + r"\customer_wide.csv",
+    parse_dates=["最早下单时间", "最近下单时间"]
+)
+
+# 观测截止日：数据集里最大下单日期
+snapshot = ow["order_purchase_timestamp"].max()
+print("观测截止日：", snapshot)
+
+# RFM 构建（成交自然人口径）
+rfm = cw.rename(columns={
+    "订单数": "F",
+    "总消费额": "M",
+    "最近下单时间": "最近购买",
+}).copy()
+rfm["R"] = (snapshot - rfm["最近购买"]).dt.days
+rfm = rfm[["customer_unique_id", "R", "F", "M"]]
+
+print("RFM 客户数：", len(rfm))
+display(rfm.describe().round(2))
+
+
+# 五分位打分：R 越小越好（反向 5→1），F/M 越大越好（正向 1→5）
+rfm["R_score"] = pd.qcut(rfm["R"], 5, labels=[5, 4, 3, 2, 1]).astype(int)
+
+# F 取值几乎只有 1，用 rank 打散分位避免 qcut 边界重合
+rfm["F_score"] = pd.qcut(
+    rfm["F"].rank(method="first"), 5, labels=[1, 2, 3, 4, 5]
+).astype(int)
+
+rfm["M_score"] = pd.qcut(rfm["M"], 5, labels=[1, 2, 3, 4, 5]).astype(int)
+rfm["RFM总分"] = rfm["R_score"] + rfm["F_score"] + rfm["M_score"]
+
+# 查看各分数段分布
+print("R 分数段分布：")
+print(rfm["R_score"].value_counts().sort_index())
+print("\nF 分数段分布：")
+print(rfm["F_score"].value_counts().sort_index())
+print("\nM 分数段分布：")
+print(rfm["M_score"].value_counts().sort_index())
+
+display(rfm[["R", "F", "M", "R_score", "F_score", "M_score", "RFM总分"]].head(10))
+
+
+import sys, subprocess
+try:
+    import sklearn
+except ImportError:
+    subprocess.run([sys.executable, "-m", "pip", "install", "scikit-learn"], check=True)
+
+from sklearn.preprocessing import StandardScaler
+from sklearn.cluster import KMeans
+from sklearn.metrics import silhouette_score
+
+# M 对数变换压长尾，再 z-score 标准化
+rfm["M_log"] = np.log1p(rfm["M"])
+feat = ["R", "M_log"]
+X = rfm[feat].values
+scaler = StandardScaler()
+Xs = scaler.fit_transform(X)
+
+# 肘部法 SSE + 轮廓系数（轮廓系数抽样 5000，避免全量距离矩阵爆内存）
+ks = range(2, 9)
+sse, sil = [], []
+for k in ks:
+    km = KMeans(n_cluster=k, random_state=42, n_init=10) if False else \
+         KMeans(n_clusters=k, random_state=42, n_init=10)
+    lab = km.fit_predict(Xs)
+    sse.append(km.inertia_)
+    sil.append(silhouette_score(Xs, lab, sample_size=5000, random_state=42))
+
+# 双轴图
+fig, ax1 = plt.subplots(figsize=(10, 4.5))
+ax1.plot(list(ks), sse, "o-", color="#3182bd", label="SSE")
+ax1.set_xlabel("聚类数 k")
+ax1.set_ylabel("SSE（簇内平方和）", color="#3182bd")
+ax2 = ax1.twinx()
+ax2.plot(list(ks), sil, "s-", color="#fd8d3c", label="轮廓系数")
+ax2.set_ylabel("轮廓系数", color="#fd8d3c")
+plt.title("肘部法 + 轮廓系数选择聚类数 k")
+fig.tight_layout()
+plt.savefig(base + r"\..\charts\聚类选k.png", dpi=150, bbox_inches="tight")
+plt.show()
+
+display(pd.DataFrame({"k": list(ks), "SSE": sse, "轮廓系数": sil}).round(3))
+
+
+best_k = 3
+km = KMeans(n_clusters=best_k, random_state=42, n_init=10)
+rfm["cluster"] = km.fit_predict(Xs)
+
+# 关联客户宽表，补客单价、评分、订单数（算复购率）
+prof = rfm.merge(
+    cw[["customer_unique_id", "平均客单价", "平均评分", "订单数"]],
+    on="customer_unique_id", how="left"
+)
+prof["是否复购"] = prof["订单数"] > 1
+
+profile = prof.groupby("cluster").agg(
+    人数=("customer_unique_id", "count"),
+    R均值=("R", "mean"),
+    F均值=("F", "mean"),
+    M均值=("M", "mean"),
+    M中位=("M", "median"),
+    客单价=("平均客单价", "mean"),
+    平均评分=("平均评分", "mean"),
+).round(2)
+profile["人数占比%"] = (profile["人数"] / profile["人数"].sum() * 100).round(1)
+repurchase = prof.groupby("cluster")["是否复购"].mean() * 100
+profile["复购率%"] = repurchase.round(1)
+
+display(profile[["人数", "人数占比%", "R均值", "F均值", "M均值", "M中位",
+                 "客单价", "平均评分", "复购率%"]])
+
+
+import matplotlib.pyplot as plt
+sample = prof.sample(n=min(5000, len(prof)), random_state=42)
+colors = {0: "#72B7B2", 1: "#4C78A8", 2: "#F2A65A"}
+
+
+fig, ax = plt.subplots(figsize=(9, 6))
+for c, sub in sample.groupby("cluster"):
+    ax.scatter(sub["R"], sub["M_log"], s=8, alpha=0.6,
+               color=colors.get(c), label=f"簇 {c}")
+ax.set_xlabel("R（最近购买间隔，天）")
+ax.set_ylabel("log(1+M) 消费额")
+ax.set_title(f"K-Means 客户分群（k={best_k}，抽样5000）")
+ax.legend()
+fig.tight_layout()
+plt.savefig(base + r"\..\charts\客户分群散点.png", dpi=150, bbox_inches="tight")
+plt.show()
+
+
+seg_name = {0: "沉睡流失客户", 1: "高价值核心客户", 2: "近期低价值新客"}
+rfm["分群"] = rfm["cluster"].map(seg_name)
+
+# 保存分群结果，供报告与后续阶段复用
+out_path = base + r"\..\data\rfm_segment.csv"
+rfm.to_csv(out_path, index=False, encoding="utf-8-sig")
+
+# 复核落表结果
+check = rfm.groupby("分群").agg(
+    人数=("customer_unique_id", "count"),
+    R均值=("R", "mean"), M均值=("M", "mean")
+).round(1)
+display(check)
+print("已保存:", out_path)
+
+
+# 1) 重新加载订单宽表（04 notebook 未保留阶段3的 d/ow）
+ow = pd.read_csv(base + r"\..\data\order_wide.csv")
+d = ow[ow["is_delivered"].astype(int) == 1].copy()
+
+# 2) 分群标签带回成交订单级宽表
+d_seg = d.merge(
+    rfm[["customer_unique_id", "cluster", "分群"]],
+    on="customer_unique_id", how="left"
+)
+d_seg["是否差评"] = d_seg["review_score"] <= 2
+
+# 3) 群级经营 / 履约 / 口碑指标
+biz = d_seg.groupby("分群").agg(
+    订单数=("order_id", "count"),
+    GMV=("订单总额", "sum"),
+    平均评分=("review_score", "mean"),
+    差评率=("是否差评", "mean"),
+    准时率=("是否准时", "mean"),
+).round(3)
+biz["GMV占比%"] = (biz["GMV"] / biz["GMV"].sum() * 100).round(1)
+biz["客单价"] = (biz["GMV"] / biz["订单数"]).round(2)
+
+display(biz[["订单数", "GMV", "GMV占比%", "客单价", "平均评分", "差评率", "准时率"]])
+
+
+# 通用函数：各群 TOP N 类别占比
+def top_share(col, n=5):
+    rows = []
+    for seg, sub in d_seg.groupby("分群"):
+        vc = sub[col].value_counts(normalize=True).head(n).round(3)
+        for k, v in vc.items():
+            rows.append({"分群": seg, col: k, "占比": v})
+    return pd.DataFrame(rows)
+
+# 1) 各群 TOP5 品类
+print("各群 TOP5 品类：")
+display(top_share("主品类", 5))
+
+# 2) 各群 TOP5 所在州
+print("各群 TOP5 州：")
+display(top_share("customer_state", 5))
+
+# 3) 各群支付方式结构（行内占比透视）
+pay = pd.crosstab(d_seg["分群"], d_seg["主要支付方式"], normalize="index").round(3)
+print("各群支付方式结构：")
+display(pay)
+
+# 4) 各群平均分期数 / 平均件数
+extra = d_seg.groupby("分群").agg(
+    平均分期=("最大分期数", "mean"),
+    平均件数=("商品件数", "mean"),
+).round(2)
+print("各群分期与件数：")
+display(extra)
+
+
+# profile 索引是 cluster 数字，先映射回中文群名，避免 join 对不上
+profile2 = profile.copy()
+profile2.index = profile2.index.map(seg_name)
+
+seg_sum = biz.join(extra).join(profile2[["复购率%", "人数占比%"]])
+
+cols = ["人数占比%", "GMV占比%", "客单价", "复购率%", "差评率", "准时率"]
+# 柔和商务配色
+colors = {
+    "高价值核心客户": "#4C78A8",   # 沉静蓝
+    "近期低价值新客": "#F2A65A",   # 柔琥珀橙
+    "沉睡流失客户": "#72B7B2",    # 灰青
+}
+
+fig, axes = plt.subplots(2, 3, figsize=(14, 8))
+for ax, col in zip(axes.flat, cols):
+    seg_sum[col].plot(
+        kind="bar", ax=ax,
+        color=[colors[i] for i in seg_sum.index],
+        alpha=0.92, edgecolor="white", linewidth=0.8,
+    )
+    ax.set_title(col)
+    ax.set_ylabel("")
+    ax.tick_params(axis="x", rotation=20)
+    ax.spines[["top", "right"]].set_visible(False)   # 去掉上右边框
+    ax.grid(axis="y", linestyle="--", alpha=0.3)     # 淡灰横向网格
+    for p in ax.patches:
+        ax.annotate(f"{p.get_height():.2f}",
+                    (p.get_x() + p.get_width()/2, p.get_height()),
+                    ha="center", va="bottom", fontsize=8)
+
+fig.suptitle("三类客户群关键经营指标对比")
+fig.tight_layout(rect=[0, 0, 1, 0.97])
+plt.savefig(base + r"\..\charts\群画像对比.png", dpi=150, bbox_inches="tight")
+plt.show()
+
+
+from sklearn.metrics import adjusted_rand_score
+
+# 换 5 个随机种子各跑一次聚类，比较簇标签一致性（ARI 对标签置换不变）
+seeds = [0, 1, 7, 42, 2024]
+labels = {}
+for sd in seeds:
+    km = KMeans(n_clusters=3, random_state=sd, n_init=10)
+    labels[sd] = km.fit_predict(Xs)
+
+# 两两 ARI 矩阵
+ari_mat = pd.DataFrame(index=seeds, columns=seeds, dtype=float)
+for a in seeds:
+    for b in seeds:
+        ari_mat.loc[a, b] = adjusted_rand_score(labels[a], labels[b])
+
+display(ari_mat.round(3))
+
+vals = [ari_mat.loc[a, b] for a in seeds for b in seeds if a < b]
+print("两两 ARI 均值:", round(np.mean(vals), 3),
+      " 最小:", round(np.min(vals), 3))
+
+
+# 最终模型（random_state=42）质心，反标准化回原始量纲
+km_final = KMeans(n_clusters=3, random_state=42, n_init=10).fit(Xs)
+cent_scaled = km_final.cluster_centers_
+cent_orig = cent_scaled * scaler.scale_ + scaler.mean_   # 列对应 R、M_log
+
+cent_df = pd.DataFrame(cent_orig, columns=["R_中心", "M_log_中心"])
+cent_df["分群"] = [seg_name[c] for c in range(3)]
+cent_df["M中心还原"] = np.expm1(cent_df["M_log_中心"]).round(2)
+
+display(cent_df[["分群", "R_中心", "M_log_中心", "M中心还原"]].round(2))
+
+
+from scipy.stats import kruskal, chi2_contingency
+
+prof2 = prof.copy()
+
+# 补回分群列（按客户ID映射，避免 prof 未携带）
+seg_map = rfm.set_index("customer_unique_id")["分群"]
+prof2["分群"] = prof2["customer_unique_id"].map(seg_map)
+prof2["是否复购"] = prof2["订单数"] > 1
+
+tests = {}
+# 连续/偏态指标用非参 KW 检验
+for col in ["R", "M", "平均客单价", "平均评分"]:
+    groups = [g[col].dropna().values for _, g in prof2.groupby("分群")]
+    h, p = kruskal(*groups)
+    tests[col] = {"统计量": round(h, 3), "p值": p}
+
+# 复购二分类用卡方检验
+ct = pd.crosstab(prof2["分群"], prof2["是否复购"])
+chi2, p_chi, _, _ = chi2_contingency(ct)
+tests["是否复购(卡方)"] = {"统计量": round(chi2, 3), "p值": p_chi}
+
+kw = pd.DataFrame(tests).T
+kw["是否显著(p<0.05)"] = np.where(kw["p值"] < 0.05, "显著", "不显著")
+display(kw.round(4))
+
+

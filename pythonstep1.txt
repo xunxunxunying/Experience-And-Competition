@@ -1,0 +1,72 @@
+import os
+import pandas as pd
+
+pd.set_option("display.width", 200)
+pd.set_option("display.max_columns", 50)
+
+ARCHIVE_DIR = r"F:\苏大\寒假实习\开源项目练习\Olist巴西电商\archive"
+print("数据目录存在：", os.path.isdir(ARCHIVE_DIR))
+
+
+CSV_FILES = {
+    "customers":            "olist_customers_dataset.csv",
+    "geolocation":          "olist_geolocation_dataset.csv",
+    "order_items":          "olist_order_items_dataset.csv",
+    "order_payments":       "olist_order_payments_dataset.csv",
+    "order_reviews":        "olist_order_reviews_dataset.csv",
+    "orders":               "olist_orders_dataset.csv",
+    "products":             "olist_products_dataset.csv",
+    "sellers":              "olist_sellers_dataset.csv",
+    "category_translation": "product_category_name_translation.csv",
+}
+
+dfs = {}
+for name, fname in CSV_FILES.items():
+    dfs[name] = pd.read_csv(os.path.join(ARCHIVE_DIR, fname), encoding="utf-8")
+    print(f"{name:22s} 行数={len(dfs[name]):>7d}")
+
+
+# -*- coding: utf-8 -*-
+"""阶段1 校验：最新一条评价口径下，准时/延迟两组的评分与差评率，对照报告原值。"""
+import sys, os
+import pandas as pd
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
+DATA = r"F:\苏大\寒假实习\开源项目练习\Olist巴西电商\archive"
+
+orders = pd.read_csv(os.path.join(DATA, "olist_orders_dataset.csv"))
+reviews = pd.read_csv(os.path.join(DATA, "olist_order_reviews_dataset.csv"))
+
+# 1) 成交且有送达时间
+d = orders[orders["order_status"] == "delivered"].copy()
+for col in ["order_purchase_timestamp", "order_delivered_customer_date", "order_estimated_delivery_date"]:
+    d[col] = pd.to_datetime(d[col], errors="coerce")
+d = d[d["order_delivered_customer_date"].notna()].copy()
+
+# 2) 评价取最新一条（与 SQL rv_latest 同口径）
+reviews["review_creation_date"] = pd.to_datetime(reviews["review_creation_date"], errors="coerce")
+reviews = reviews.sort_values(["order_id", "review_creation_date"], ascending=[True, False])
+rv = reviews.drop_duplicates("order_id", keep="first")
+
+# 3) 关联 + 延迟标记
+m = d.merge(rv[["order_id", "review_score"]], on="order_id", how="left")
+m["late"] = (m["order_delivered_customer_date"].dt.normalize()
+             - m["order_estimated_delivery_date"].dt.normalize()).dt.days > 0
+m = m[m["review_score"].notna()].copy()
+
+print(f"建模样本: {len(m)}  平均评分: {m['review_score'].mean():.3f}")
+g = m.groupby("late")["review_score"].agg(
+    n="count", avg="mean",
+    bad_rate=lambda x: (x <= 2).mean()
+)
+g["bad_rate"] = (g["bad_rate"] * 100).round(2)
+g["avg"] = g["avg"].round(3)
+print(g)
+
+print("\n报告原值对照：准时 89,443 / 4.29 / 9.2%；延迟 6,381 / 2.27 / 60.9%；总样本 95,824 / 4.16")
+
+
